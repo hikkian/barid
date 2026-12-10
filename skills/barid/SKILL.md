@@ -22,7 +22,7 @@ The board lives in `.barid/board.json`, found by searching upward from the curre
 
 ## Who you are
 
-- **The person** works in the panel (`barid open`). Only the person can approve proposals, accept reports and set any status. Never pass `--human` yourself and never set `BARID_ACTOR=human`.
+- **The person** works in the panel (`barid open`). Only the person can approve proposals, accept reports and set any status. Never pass `--human` yourself and never set `BARID_ACTOR=human`, unless the person told you to in this conversation (see «Things never to do»).
 - **A planner agent** (the session that plans the work) adds, edits and cancels tasks. If the person did not trust it, its additions become *proposals* the person approves. Do not try to get around this.
 - **A worker agent** (a session that executes a task) claims its task, does the work, finishes with a report. It may leave notes and propose follow-up tasks, nothing else.
 
@@ -65,7 +65,7 @@ Read the dependency reports it lists before writing; the prompt should build on 
 ## Running a task (worker)
 
 1. `barid next --lane <your lane>` prints the next ready task and its prompt. Exit code `0`: a task was printed. `2`: nothing is queued for the lane. `3`: nothing can start yet but will without anyone's help (a start time, a task of another session, a conflict): ask again later, or use `next --wait 300`. `4`: it waits for the person. When the person pasted a prompt to you, it already contains your task id and the exact commands: use those.
-2. `barid claim T1 --by "<you>"`. If it is refused (a conflicting task is running, or the task must wait), **stop and tell the person why**, unless you were told to work through the night: then a refusal with exit code 3 is waiting, repeat it with `--wait 300`. Do not work around it and never use `--force`.
+2. `barid claim T1 --by "<you>"`. If it is refused (a conflicting task is running, or the task must wait), **stop and tell the person why**, unless you were told to work through the night: then a refusal with exit code 3 is waiting, repeat it with `--wait 300`. Do not work around it, and do not use `--force` unless the person told you to in this conversation.
 3. Do the work. For long tasks run `barid heartbeat T1 --by "<you>"` now and then; an expired lease shows up as stale in the panel.
 4. Write your report file, then `barid finish T1 --report <path> --outcome <complete|partial|failed> --by "<you>"`. Be honest about the outcome: `complete` only when every acceptance check was met and nothing is left; `partial` when you stopped early (a safety limit, the deadline, an error) or skipped parts; `failed` when the main goal was not reached. Only `complete` starts dependent tasks by itself, the person decides about the rest. The task goes to *review*; the person accepts it.
 5. If something blocks you, `barid note T1 "<what>" --by "<you>"`. If you think of a follow-up task, `barid add <ID> --lane <lane> --title ... --text-file ... --by "<you>"`; it arrives as a proposal.
