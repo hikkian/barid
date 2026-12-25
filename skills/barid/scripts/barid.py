@@ -43,6 +43,40 @@ SELF_RESOLVING = ("begin_time", "dependency", "conflict")
 
 
 STALE_GRACE_SECONDS = 300     # a lease is only taken as lost this long after it ran out: a computer that slept lets its sessions renew first
+STALE_UNBLOCK_MINUTES = 30.0  # after this long past lease expiry, a stale claim stops blocking quiet/noisy/resource (lane stays held)
+
+
+def stale_unblock_seconds(d: dict) -> float:
+    return float(d.get("policy", {}).get("stale_unblock_minutes", STALE_UNBLOCK_MINUTES)) * 60.0
+
+
+def _stale_lease_line(c: dict) -> str:
+    cl = c.get("claim") or {}
+    return f"карточка {c['id']}, сессия {cl.get('by') or '?'}, аренда истекла в {local_time(cl.get('lease_until') or '')}"
+
+
+def record_stale_leases(d: dict, now=None) -> list:
+    """Append a `stale-lease` event once per (task id, lease_until) when a running task crosses stale_unblock_minutes."""
+    now = now or now_dt()
+    comp = compute(d, now)
+    seen = {(e.get("id"), e.get("lease_until")) for e in d.get("events", []) if e.get("action") == "stale-lease"}
+    added = []
+    for c in comp:
+        if not c.get("stale_unblocked"):
+            continue
+        cl = c.get("claim") or {}
+        lu = cl.get("lease_until") or ""
+        key = (c["id"], lu)
+        if key in seen:
+            continue
+        detail = _stale_lease_line(c)
+        ev = {"t": now.isoformat(), "by": "barid", "action": "stale-lease", "id": c["id"], "detail": detail, "lease_until": lu}
+        d.setdefault("events", []).append(ev)
+        if len(d["events"]) > 500:
+            d["events"] = d["events"][-500:]
+        seen.add(key)
+        added.append(ev)
+    return added
 
 
 def is_hard(r: dict) -> bool:
@@ -981,7 +1015,9 @@ def compute(d: dict, now=None) -> list:
         cl = i.get("claim")
         ts = parse_ts(cl.get("lease_until")) if cl else None
         c["stale"] = bool(i["status"] == "running" and ts and ts < now)
-        c["gone"] = bool(c["stale"] and (now - ts).total_seconds() > STALE_GRACE_SECONDS)       # stale for good: nothing will renew it
+        stale_secs = (now - ts).total_seconds() if (c["stale"] and ts) else 0.0
+        c["gone"] = bool(c["stale"] and stale_secs > STALE_GRACE_SECONDS)       # stale for good: nothing will renew it
+        c["stale_unblocked"] = bool(c["stale"] and stale_secs >= stale_unblock_seconds(d))
         out.append(c)
         by_id[i["id"]] = c
     # tasks that really hold something: one that runs, or one the person sent that has nothing left to wait for. A sent task that
@@ -991,9 +1027,16 @@ def compute(d: dict, now=None) -> list:
         i = items[c["id"]]
         for a in holders:
             if a["id"] != c["id"]:
-                r = conflict_reason(d, i, a, cache)
-                if r:
-                    c["conflicts"].append({"id": a["id"], "why": r, **({"stale": True} if a["gone"] else {})})
+                found = conflicts_between(d, i, a, cache)
+                if a.get("stale_unblocked"):
+                    found = [x for x in found if x["rule"] not in ("quiet", "resource")]
+                if found:
+                    entry = {"id": a["id"], "why": found[0]["why"]}
+                    if a["gone"]:
+                        entry["stale"] = True
+                    if a.get("stale_unblocked"):
+                        entry["stale_unblocked"] = True
+                    c["conflicts"].append(entry)
         for res in cache.eff(i)["uses"]:
             h = holds.get(res)
             if h and h.get("task") != c["id"] and h.get("task") in items:
@@ -2345,7 +2388,11 @@ def digest(d: dict, since: dt.datetime, now=None) -> dict:
     return {
         "since": since.isoformat(), "now": now.isoformat(), "sessions": sessions, "ended": ended,
         "running": [{"id": c["id"], "title": c["title"], "lane": c["lane"], "by": (c.get("claim") or {}).get("by", ""), "since": (c.get("claim") or {}).get("at", ""),
-                     "deadline": (c.get("claim") or {}).get("deadline", ""), "stale": c["stale"]} for c in comp if c["status"] == "running"],
+                     "deadline": (c.get("claim") or {}).get("deadline", ""), "lease_until": (c.get("claim") or {}).get("lease_until", ""),
+                     "stale": c["stale"], "stale_unblocked": c.get("stale_unblocked", False)} for c in comp if c["status"] == "running"],
+        "stale_leases": [{"id": c["id"], "by": (c.get("claim") or {}).get("by", ""), "lane": c["lane"],
+                          "lease_until": (c.get("claim") or {}).get("lease_until", ""), "line": _stale_lease_line(c)}
+                         for c in comp if c.get("stale_unblocked")],
         "needs_you": needs_you,
         "waiting": [{"id": c["id"], "title": c["title"], "lane": c["lane"], "reasons": c["reasons"]} for c in comp if c["status"] == "queued" and c["reasons"]],
         "next_ready": [c["id"] for c in comp if c["state"] == "ready"],
@@ -2382,7 +2429,12 @@ def digest_text(g: dict) -> str:
     if g["running"]:
         out.append("Running:")
         for r in g["running"]:
-            out.append(f"  {r['id']:<6} {r['by']} since {local_time(r['since'])}" + (f", deadline {local_time(r['deadline'])}" if r["deadline"] else "") + ("  LEASE EXPIRED (session may be dead)" if r["stale"] else ""))
+            tag = "  (stale, не блокирует)" if r.get("stale_unblocked") else ("  LEASE EXPIRED (session may be dead)" if r["stale"] else "")
+            out.append(f"  {r['id']:<6} {r['by']} since {local_time(r['since'])}" + (f", deadline {local_time(r['deadline'])}" if r["deadline"] else "") + tag)
+    if g.get("stale_leases"):
+        out.append("Stale leases:")
+        for sl in g["stale_leases"]:
+            out.append(f"  {sl['line']}")
     if g["needs_you"]:
         out.append("Needs you:")
         verb = {"accept": "accept the report", "approve": "approve the proposal", "decision": "decide: it waits for", "never": "fix the dependency on"}
@@ -2482,6 +2534,8 @@ def fmt_line(c: dict) -> str:
         extra = " (after " + ", ".join(c["waiting_on"]) + ")" if c["waiting_on"] else f" (not before {local_time(c['not_before'])})"
     elif c["state"] == "blocked":
         extra = " (blocked by " + ", ".join(f"{x['id']}:{x['why']}" for x in c["conflicts"]) + ")"
+    elif c.get("stale_unblocked"):
+        extra = " (stale, не блокирует)"
     elif c.get("stale"):
         extra = " (lease expired)"
     return f"{c['id']:<6} {c['state']:<9} {c['lane']:<10} {c['title']}{extra}"
@@ -3240,6 +3294,7 @@ def cmd_worker(args):
 
 POLICY_KEYS = {"dependents_wait_for_accept": (bool, False, "a report that ended complete unlocks its dependents only after the person accepts it"),
                "lease_hours": (float, 12.0, "how long a claim lasts before it counts as expired (a task with a timebox gets at least timebox + 1 hour)"),
+               "stale_unblock_minutes": (float, STALE_UNBLOCK_MINUTES, "minutes after lease expiry before a stale task stops blocking quiet/noisy/resource (lane stays held)"),
                "footer": (bool, True, "put the 'how to finish' footer under every prompt"),
                "handoff": (bool, True, "add the handoff lines to the prompts"),
                "git_check": (bool, True, "snapshot git at claim and compare at finish (files outside the declared scope)")}
@@ -3254,12 +3309,14 @@ def parse_policy_value(key: str, text: str):
         if t in ("false", "no", "off", "0"):
             return False
         raise RBError(f"{key} is true or false, not {text!r}", "bad_input", field=key)
+    unit = "minutes" if key == "stale_unblock_minutes" else "hours"
+    upper = 24 * 60 * 30 if key == "stale_unblock_minutes" else 24 * 30
     try:
         v = float(text)
     except ValueError:
-        raise RBError(f"{key} is a number of hours, not {text!r}", "bad_input", field=key) from None
-    if not 0 < v <= 24 * 30:
-        raise RBError(f"{key} must be more than 0 and at most {24 * 30} hours", "bad_input", field=key)
+        raise RBError(f"{key} is a number of {unit}, not {text!r}", "bad_input", field=key) from None
+    if not 0 < v <= upper:
+        raise RBError(f"{key} must be more than 0 and at most {upper} {unit}", "bad_input", field=key)
     return v
 
 
@@ -3306,7 +3363,11 @@ def cmd_accept_clean(args):
 def cmd_digest(args):
     board = find_board(getattr(args, "board", None))
     d = load(board)
-    g = digest(d, parse_since(args.since))
+    now = now_dt()
+    if any(c.get("stale_unblocked") for c in compute(d, now)):
+        mutate(board, lambda dd: record_stale_leases(dd, now))
+        d = load(board)
+    g = digest(d, parse_since(args.since, now), now)
     out(args, g, digest_text(g))
 
 

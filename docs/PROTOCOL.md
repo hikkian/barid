@@ -57,6 +57,8 @@ Active tasks are those in `sent` or `running`. `claim` is refused when it would 
 
 `claim` records `{by, at, lease_until, signal}` (`policy.lease_hours`, default 12; with a `timebox` also `deadline`, and the lease is at least timebox + 1 hour; `barid worker` uses 3 minutes and renews it once a minute). `heartbeat` extends it and refreshes `signal` (the last sign of life; heartbeats are not logged as events). An expired lease marks the task `stale` in the views but does not free it; the person (or the owner) releases it.
 
+Once a claim stays expired past `policy.stale_unblock_minutes` (default `30` minutes), `compute()` marks it `stale_unblocked` (`stale, не блокирует` in `list`/`digest`). It stops blocking other tasks on `quiet`/`noisy` and `resource` conflicts so a forgotten session cannot stall the queue overnight, while its `lane` remains occupied (and explicit `paths` conflicts stay in effect). `digest` logs a `stale-lease` event once per `(id, lease_until)` and prints `карточка X, сессия Y, аренда истекла в HH:MM`. A `heartbeat` extends `lease_until` and restores the normal blocking immediately.
+
 Each lane may carry `seen`: `{at, by, state: idle|waiting|working, task, reason}`, written by `next`, `claim`, `heartbeat`, `note` and `finish` (not by a background process) and shown in the panel; and `unattended: true`, which selects the connection text for a session that waits and never stops to ask.
 
 Exit codes of `next`: `0` a task was printed, `2` nothing is queued in the lane, `3` nothing can start yet but will by itself, `4` nothing will change without the person. `claim` exits `3` when the task must wait (`begin_time`, `waiting`, `conflict`) and `4` when it needs the person (`stuck`); `--wait SECONDS` on both waits for the first kind.
